@@ -26,3 +26,11 @@ rules:
     verbs:
       - get
       - list
+  # DataPowerService status is used to verify the gateway pods before the datapower net contacts them
+  - apiGroups:
+      - datapower.ibm.com
+    resources:
+      - datapowerservices
+    verbs:
+      - get
+      - list

@@ -19,17 +19,20 @@ import (
 	"github.com/IBM/alchemy-logging/src/go/alog"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promauto"
+	corev1 "k8s.io/api/core/v1"
 	v1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/kubernetes"
 )
 
 type DataPower struct {
 	nets.BaseNet
-	ErrorCount    int
-	Config        DataPowerNetConfig
-	metrics       map[string]*prometheus.GaugeVec
-	invokeCounter *prometheus.CounterVec
+	ErrorCount      int
+	Config          DataPowerNetConfig
+	metrics         map[string]*prometheus.GaugeVec
+	invokeCounter   *prometheus.CounterVec
+	rejectedCounter *prometheus.CounterVec
 }
 
 type DataPowerNetConfig struct {
@@ -259,9 +262,26 @@ func (d *DataPower) registerMetrics() {
 	d.metrics["invoke_api_cert_expiry"] = promauto.NewGaugeVec(prometheus.GaugeOpts{Name: "datapower_api_cert_remaining_seconds", Help: "seconds until the presented TLS certificate expires"}, []string{"pod", "namespace", "name"})
 
 	d.invokeCounter = promauto.NewCounterVec(prometheus.CounterOpts{Name: "datapower_invoke_api_status_total"}, []string{"pod", "namespace", "name", "code"})
+
+	// Pods (or whole gateway clusters) that were not sent credentials because they could not be verified
+	d.rejectedCounter = promauto.NewCounterVec(prometheus.CounterOpts{Name: "trawler_datapower_rejected_pods_total", Help: "pods not contacted because they could not be verified as belonging to a GatewayCluster"}, []string{"namespace", "reason"})
 }
 
+// reject records that a pod, or a whole gateway cluster, was not contacted.
+func (d *DataPower) reject(namespace string, reason string, format string, args ...any) {
+	log.Log(alog.WARNING, "Not contacting datapower in namespace %s (%s): %s", namespace, reason, fmt.Sprintf(format, args...))
+	d.rejectedCounter.WithLabelValues(namespace, reason).Inc()
+}
+
+// findGW discovers the DataPower pods for each GatewayCluster and gathers
+// metrics from those that can be verified - see discovery.go.
 func (d *DataPower) findGW(dynamicClient dynamic.DynamicClient) error {
+	// Skip the whole cycle, without contacting any pod, if there are no credentials to send
+	if _, _, err := d.credentials(); err != nil {
+		log.Log(alog.ERROR, "Skipping datapower collection: %v", err)
+		return err
+	}
+
 	config, err := nets.GetKubeConfig()
 	if err != nil {
 		log.Log(alog.ERROR, "Failed to get config: %v", err)
@@ -274,55 +294,112 @@ func (d *DataPower) findGW(dynamicClient dynamic.DynamicClient) error {
 		return err
 	}
 
-	// List all pods from datapower CRDs that are running - we can't get status from them if they're not
-	listOptions := v1.ListOptions{
-		LabelSelector: "crd.apiconnect.ibm.com/kind=datapower",
-		FieldSelector: "status.phase=Running"}
+	if d.Config.Insecure {
+		log.Log(alog.WARNING, "datapower net has insecure set - the DataPower credentials are sent without verifying the certificate of the pod")
+	}
 
 	log.Log(alog.INFO, "Looking in namespace : %v", d.Config.Namespace)
-	pods, err := clientset.CoreV1().Pods(d.Config.Namespace).List(context.Background(), listOptions)
+	gwList, err := dynamicClient.Resource(gatewayClusterGVR).Namespace(d.Config.Namespace).List(context.Background(), v1.ListOptions{})
 	if err != nil {
-		log.Log(alog.ERROR, "Failed to list pods: %v", err)
+		log.Log(alog.ERROR, "Failed to list gateway clusters: %v", err)
+		return err
+	}
+	var errs []error
+	for _, gc := range gatewayClusters(gwList.Items) {
+		log.Log(alog.DEBUG, "gateway cluster: %v", gc)
+		if err := d.findGatewayClusterPods(dynamicClient, clientset, gc); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
+}
+
+// findGatewayClusterPods gathers metrics from the verified pods of one GatewayCluster.
+func (d *DataPower) findGatewayClusterPods(dynamicClient dynamic.DynamicClient, clientset kubernetes.Interface, gc gatewayCluster) error {
+	ctx := context.Background()
+	instanceSelector := fmt.Sprintf("%s=%s,%s=%s", instanceLabel, gc.Name, kindLabel, kindValue)
+
+	// The pod selector comes from the Service the operator created for the gateway cluster
+	services, err := clientset.CoreV1().Services(gc.Namespace).List(ctx, v1.ListOptions{LabelSelector: instanceSelector})
+	if err != nil {
+		d.reject(gc.Namespace, reasonLookupFailed, "failed to list services for %s: %v", gc, err)
+		return err
+	}
+	selector, ok := ownedServiceSelector(gc, services.Items)
+	if !ok {
+		d.reject(gc.Namespace, reasonNoService, "no service controlled by gateway cluster %s", gc)
+		return nil
+	}
+
+	// The pods the operator reports it created
+	dpsList, err := dynamicClient.Resource(dataPowerServiceGVR).Namespace(gc.Namespace).List(ctx, v1.ListOptions{})
+	if err != nil {
+		d.reject(gc.Namespace, reasonLookupFailed, "failed to list DataPowerServices for %s: %v", gc, err)
+		return err
+	}
+	allowed, ok := ownedPodNames(gc, dpsList.Items)
+	if !ok {
+		d.reject(gc.Namespace, reasonNoDataPowerService, "no DataPowerService controlled by gateway cluster %s", gc)
+		return nil
+	}
+
+	// List the pods that are running - we can't get status from them if they're not
+	listOptions := v1.ListOptions{
+		LabelSelector: labels.SelectorFromSet(selector).String(),
+		FieldSelector: "status.phase=Running"}
+	pods, err := clientset.CoreV1().Pods(gc.Namespace).List(ctx, listOptions)
+	if err != nil {
+		d.reject(gc.Namespace, reasonLookupFailed, "failed to list pods for %s: %v", gc, err)
 		return err
 	}
 	log.Log(alog.TRACE, "pods found: ", len(pods.Items))
-	for _, pod := range pods.Items {
-		log.Log(alog.DEBUG, "pod name: %v", pod.Name)
-		var V5Compatible bool
-		//Check for APICONNECT_V5_COMPAT_MODE set to on
-		for _, env := range pod.Spec.Containers[0].Env {
-			if env.Name == "APICONNECT_V5_COMPAT_MODE" && env.Value == "on" {
-				log.Log(alog.DEBUG, "Running in v5 compatibility mode")
-				V5Compatible = true
-			}
+	for i := range pods.Items {
+		pod := pods.Items[i]
+		if reason := validatePod(&pod, allowed); reason != "" {
+			d.reject(pod.Namespace, reason, "pod %s did not match gateway cluster %s", pod.Name, gc)
+			continue
 		}
-		ip := pod.Status.PodIP
-		log.Log(alog.DEBUG, "Pod IP is ", ip)
-		if d.Config.Host != "" {
-			log.Log(alog.TRACE, "Overriding host from %s to %s", ip, d.Config.Host)
-			ip = d.Config.Host
-		}
-		d.firmwareVersion(ip, pod.Name, pod.Namespace)
-		d.logTargetStatus(ip, pod.Name, pod.Namespace)
-		d.tcpSummary(ip, pod.Name, pod.Namespace)
-		d.analyticsStatus(ip, pod.Name, pod.Namespace)
-		d.gatewayPeeringStatus(ip, pod.Name, pod.Namespace)
-		d.openTelemetryExporterStatus(ip, pod.Name, pod.Namespace)
-		d.apiConnectGatewayServiceStatus(ip, pod.Name, pod.Namespace)
-		d.objectCounts(ip, pod.Name, pod.Namespace)
-		if V5Compatible {
-			//  - [v5c] WSMAgentStatus
-			//  - [v5c] Cache Summary
-			log.Log(alog.DEBUG, "v5c - Cache and wsm status not yet supported")
-		} else {
-			d.documentCacheSummaryAPIGW(ip, pod.Name, pod.Namespace)
-		}
-
-		if d.Config.APITests.Enabled {
-			d.doAPITests(ip, pod.Name, pod.Namespace)
-		}
+		d.fishPod(pod)
 	}
 	return nil
+}
+
+// fishPod gathers the metrics from a pod that has been verified.
+func (d *DataPower) fishPod(pod corev1.Pod) {
+	log.Log(alog.DEBUG, "pod name: %v", pod.Name)
+	var V5Compatible bool
+	//Check for APICONNECT_V5_COMPAT_MODE set to on
+	for _, env := range pod.Spec.Containers[0].Env {
+		if env.Name == "APICONNECT_V5_COMPAT_MODE" && env.Value == "on" {
+			log.Log(alog.DEBUG, "Running in v5 compatibility mode")
+			V5Compatible = true
+		}
+	}
+	ip := pod.Status.PodIP
+	log.Log(alog.DEBUG, "Pod IP is ", ip)
+	if d.Config.Host != "" {
+		log.Log(alog.TRACE, "Overriding host from %s to %s", ip, d.Config.Host)
+		ip = d.Config.Host
+	}
+	d.firmwareVersion(ip, pod.Name, pod.Namespace)
+	d.logTargetStatus(ip, pod.Name, pod.Namespace)
+	d.tcpSummary(ip, pod.Name, pod.Namespace)
+	d.analyticsStatus(ip, pod.Name, pod.Namespace)
+	d.gatewayPeeringStatus(ip, pod.Name, pod.Namespace)
+	d.openTelemetryExporterStatus(ip, pod.Name, pod.Namespace)
+	d.apiConnectGatewayServiceStatus(ip, pod.Name, pod.Namespace)
+	d.objectCounts(ip, pod.Name, pod.Namespace)
+	if V5Compatible {
+		//  - [v5c] WSMAgentStatus
+		//  - [v5c] Cache Summary
+		log.Log(alog.DEBUG, "v5c - Cache and wsm status not yet supported")
+	} else {
+		d.documentCacheSummaryAPIGW(ip, pod.Name, pod.Namespace)
+	}
+
+	if d.Config.APITests.Enabled {
+		d.doAPITests(ip, pod.Name, pod.Namespace)
+	}
 }
 
 func (d *DataPower) doAPITests(ip string, pod string, namespace string) {
@@ -753,27 +830,38 @@ func (d *DataPower) apiConnectGatewayServiceStatus(ip string, podName string, po
 	}
 }
 
-func (d *DataPower) invokeRestMgmt(ip string, path string) (*http.Response, error) {
-	log.Log(alog.TRACE, "Entering invokeRestMgmt(%s,%s)", ip, path)
-	secretPath := os.Getenv(("DP_CREDS"))
-	username := ""
-	// If username in config use this
-	if d.Config.Username != "" {
-		username = d.Config.Username
+// credentials returns the username and password for the REST management
+// interface. The username comes from the secret mounted at DP_CREDS unless it
+// is set in the config. An error is returned if either is missing, so that a
+// request is never sent without credentials.
+func (d *DataPower) credentials() (string, string, error) {
+	secretPath := os.Getenv("DP_CREDS")
+	username := d.Config.Username
+	if username == "" {
+		userBytes, err := os.ReadFile(filepath.Clean(secretPath + "/username"))
+		if err != nil {
+			return "", "", fmt.Errorf("no datapower username in config or in %s/username: %w", secretPath, err)
+		}
+		username = string(userBytes)
 	}
 	if username == "" {
-		user_byte, err := os.ReadFile(filepath.Clean(secretPath + "/username"))
-		if err != nil {
-			log.Log(alog.ERROR, err.Error())
-		} else {
-			username = string(user_byte)
-		}
+		return "", "", fmt.Errorf("datapower username is empty in config and in %s/username", secretPath)
 	}
 	password, err := os.ReadFile(filepath.Clean(secretPath + "/password"))
 	if err != nil {
-		log.Log(alog.ERROR, err.Error())
+		return "", "", fmt.Errorf("failed to read datapower password from %s/password: %w", secretPath, err)
 	}
 	log.Log(alog.DEBUG, "Using username %s from %s", username, secretPath)
+	return username, string(password), nil
+}
+
+func (d *DataPower) invokeRestMgmt(ip string, path string) (*http.Response, error) {
+	log.Log(alog.TRACE, "Entering invokeRestMgmt(%s,%s)", ip, path)
+	username, password, err := d.credentials()
+	if err != nil {
+		log.Log(alog.ERROR, err.Error())
+		return nil, err
+	}
 	client := &http.Client{
 		Timeout: time.Second * time.Duration(d.Config.TimeOut),
 	}
@@ -812,7 +900,7 @@ func (d *DataPower) invokeRestMgmt(ip string, path string) (*http.Response, erro
 	}
 	req.Header.Set("User-Agent", "trawler/"+nets.Version)
 
-	req.SetBasicAuth(string(username), string(password))
+	req.SetBasicAuth(username, password)
 
 	response, err := client.Do(req)
 	if err != nil {

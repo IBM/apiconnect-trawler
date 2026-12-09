@@ -33,8 +33,7 @@ logging:
 nets:
   datapower:
     enabled: true
-    timeout: 5 
-    username: trawler-monitor
+    timeout: 5
     namespace: apic-gateway
   product:
     enabled: true
@@ -57,6 +56,7 @@ Feature requests and issue reports are welcome as [github issues](https://github
  - [Metrics gathered by trawler](docs/metrics.md)
  - [Install](docs/install.md)
  - [Configuring Trawler](docs/config.md)
+ - [Creating a read-only DataPower user](docs/datapower-readonly-user.md)
  - [Frequently asked questions](docs/faq.md)
 
 

@@ -16,8 +16,13 @@ nets:
     frequency: 600        
   datapower:
     enabled: true
-    username: admin
+    # The username and password are read from the trawler-dp-creds secret
+    # (DP_CREDS). Use a read-only DataPower user rather than admin - the net only
+    # makes GET requests. See docs/datapower-readonly-user.md.
     namespace: gateway-namespace
+    # Skips TLS verification of the DataPower REST management certificate, which
+    # is self-signed by default. Set to false once the gateway presents a
+    # CA-signed certificate with an IP SAN for the pod IP. See docs/config.md.
     insecure: true
     api_tests:
       enabled: false
