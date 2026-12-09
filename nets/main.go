@@ -106,6 +106,27 @@ func GetKubeConfig() (*rest.Config, error) {
 	}
 	return config, nil
 }
+var kubeClient *kubernetes.Clientset
+
+// GetKubeClient returns a client for core Kubernetes objects (pods,
+// services, ...), creating it on first use.
+func GetKubeClient() *kubernetes.Clientset {
+	if kubeClient != nil {
+		return kubeClient
+	}
+	config, err := GetKubeConfig()
+	if err != nil {
+		log.Log(alog.FATAL, "error getting Kubernetes config: %v", err)
+		os.Exit(1)
+	}
+	kubeClient, err = kubernetes.NewForConfig(config)
+	if err != nil {
+		log.Log(alog.FATAL, "error creating kube client: %v", err)
+		os.Exit(1)
+	}
+	return kubeClient
+}
+
 func GetDynamicKubeClient() *dynamic.DynamicClient {
 	if dynamicClient != nil {
 		return dynamicClient
@@ -252,8 +273,6 @@ func GetToken(management_url string, secretPath string, certPath string, insecur
 			"grant_type":    "client_credentials",
 		})
 	}
-	log.Log(alog.DEBUG, string(postBody))
-
 	tokenRequest := bytes.NewBuffer(postBody)
 
 	// Set up the trust for the CA Certificate

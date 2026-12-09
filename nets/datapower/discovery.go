@@ -5,9 +5,9 @@ import (
 	"regexp"
 
 	corev1 "k8s.io/api/core/v1"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"nets"
 )
 
 // Discovery of DataPower pods that are safe to send the REST management
@@ -61,24 +61,6 @@ type gatewayCluster struct {
 	UID       string
 }
 
-// controlledBy returns true if one of the owner references is the controller
-// reference to an object of the given API group and kind with the given UID.
-func controlledBy(owners []metav1.OwnerReference, group string, kind string, uid string) bool {
-	for _, owner := range owners {
-		if owner.Controller == nil || !*owner.Controller {
-			continue
-		}
-		gv, err := schema.ParseGroupVersion(owner.APIVersion)
-		if err != nil {
-			continue
-		}
-		if gv.Group == group && owner.Kind == kind && string(owner.UID) == uid {
-			return true
-		}
-	}
-	return false
-}
-
 // gatewayClusters converts the unstructured GatewayCluster list in to the
 // fields needed for discovery.
 func gatewayClusters(items []unstructured.Unstructured) []gatewayCluster {
@@ -99,7 +81,7 @@ func gatewayClusters(items []unstructured.Unstructured) []gatewayCluster {
 // instance, are ignored.
 func ownedServiceSelector(gc gatewayCluster, services []corev1.Service) (map[string]string, bool) {
 	for _, svc := range services {
-		if !controlledBy(svc.OwnerReferences, gatewayClusterGroup, gatewayClusterKind, gc.UID) {
+		if !nets.ControlledBy(svc.OwnerReferences, gatewayClusterGroup, gatewayClusterKind, gc.UID) {
 			continue
 		}
 		if svc.Spec.Selector[kindLabel] != kindValue || svc.Spec.Selector[instanceLabel] != gc.Name {
@@ -117,7 +99,7 @@ func ownedPodNames(gc gatewayCluster, items []unstructured.Unstructured) (map[st
 	names := map[string]struct{}{}
 	found := false
 	for _, item := range items {
-		if !controlledBy(item.GetOwnerReferences(), gatewayClusterGroup, gatewayClusterKind, gc.UID) {
+		if !nets.ControlledBy(item.GetOwnerReferences(), gatewayClusterGroup, gatewayClusterKind, gc.UID) {
 			continue
 		}
 		found = true

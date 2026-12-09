@@ -140,6 +140,8 @@ Sample config:
  - namespace: namespace the analytics subsystem is deployed in
  - insecure: (default false) when set to true, certificate validation will be skipped when making API calls to the analytics subsystem
 
+The analytics director endpoint is taken from `status.services.director` of the `AnalyticsCluster` resource. Before the analytics client certificate is presented, trawler verifies that the Service named there is controlled (by UID) by that `AnalyticsCluster` - if it is not, the endpoint is not contacted and the `trawler_rejected_endpoints_total` metric is incremented. The `host` setting overrides this and is used as-is.
+
 ### Manager net certificate configuration
 
 The manager net uses the `MGMT_CERTS` environment variable to locate certificates for secure communication. This should point to a directory containing the ca certificate for the management subsystem in ca.crt (typically by mounting the management-server secret)
@@ -151,6 +153,8 @@ Sample config:
         # other manager options...
 
  - insecure: (default false) when set to true, certificate validation will be skipped when making API calls to the management subsystem
+
+The management server endpoint is taken from `status.services.juhu` of the `ManagementCluster` resource. Before the management credentials are sent, trawler verifies that the Service named there is controlled (by UID) by that `ManagementCluster` - if it is not, the endpoint is not contacted and the `trawler_rejected_endpoints_total` metric is incremented. The `MGMT_HOST` environment variable overrides this and is used as-is.
 
 ### Analytics net certificate configuration
 

@@ -25,5 +25,6 @@ func TestGetToken(t *testing.T) {
 
 	testLogger.Log(alog.DEBUG, "fetched token: %s", token)
 	assert.Nil(err)
-	assert.Equal("123445", token)
+	assert.Equal("123445", token.Token)
+	assert.NotZero(token.Expires)
 }
