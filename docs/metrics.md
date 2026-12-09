@@ -41,6 +41,7 @@ The kind of metrics that trawler collects are currently as follows and are provi
 | Invoke test API (defined in config) response time | datapower_invoke_api_{name}_time |
 | Invoke test API (defined in config) status | datapower_invoke_api_{name}_status_total (code=200, 500 etc. ) |
 | Invoke test API (defined in config) created | datapower_invoke_api_{name}_status_created |
+| Pods or gateway clusters not contacted because they could not be verified | trawler_datapower_rejected_pods_total (namespace, reason) |
 
 
 ### Analytics subsystem

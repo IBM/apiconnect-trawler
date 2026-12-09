@@ -13,6 +13,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promauto"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/client-go/kubernetes"
 )
 
 type Manager struct {
@@ -108,6 +109,12 @@ func invokeAPI(url string, certPath string, token string, insecure bool) (*http.
 }
 
 var log = alog.UseChannel("apim")
+
+// Indirection points for testing
+var (
+	getCustomResourceList = nets.GetCustomResourceList
+	getKubeClient         = func() kubernetes.Interface { return nets.GetKubeClient() }
+)
 
 func (m *Manager) registerMetrics() {
 	m.metrics = make(map[string]*prometheus.GaugeVec)
@@ -232,7 +239,10 @@ type ManagementClusterInfo struct {
 
 func (m *Manager) findAPIM() error {
 	m.Config.CertPath = os.Getenv("MGMT_CERTS")
-	apims := nets.GetCustomResourceList("management.apiconnect.ibm.com", "v1beta1", "managementclusters", m.Config.Namespace)
+	if m.Config.Insecure {
+		log.Log(alog.WARNING, "manager net has insecure set - the management credentials are sent without verifying the certificate of the server")
+	}
+	apims := getCustomResourceList("management.apiconnect.ibm.com", "v1beta1", "managementclusters", m.Config.Namespace)
 
 	if apims == nil {
 		return nil
@@ -248,7 +258,13 @@ func (m *Manager) findAPIM() error {
 
 func (m *Manager) processManagementCluster(apim unstructured.Unstructured) error {
 	// Extract management cluster information
-	clusterInfo := extractManagementClusterInfo(apim.Object)
+	clusterInfo, ok := extractManagementClusterInfo(apim)
+	if !ok {
+		// The endpoint could not be verified as belonging to this
+		// ManagementCluster - it has already been logged and counted, do not
+		// send any credentials to it
+		return nil
+	}
 	log.Log(alog.INFO, "Found managementcluster: name %s, namespace %s, version: %s",
 		clusterInfo.Name, clusterInfo.Namespace, clusterInfo.Version)
 
@@ -303,11 +319,13 @@ func aggregateCatalogMetricsToOrg(orgCounts *CountStruct, catalogCounts CountStr
 	orgCounts.Subscriptions += catalogCounts.Subscriptions
 }
 
-func extractManagementClusterInfo(apimObject map[string]interface{}) ManagementClusterInfo {
-	// Extract management cluster information from the given APIManager object
-	// and return a ManagementClusterInfo struct.
-	metadata := apimObject["metadata"].(map[string]interface{})
-	status := apimObject["status"].(map[string]interface{})
+func extractManagementClusterInfo(apim unstructured.Unstructured) (ManagementClusterInfo, bool) {
+	// Extract management cluster information from the given ManagementCluster object
+	// and return the ManagementClusterInfo struct. The second return value is
+	// false when the management server endpoint named in the status could not
+	// be verified as belonging to this ManagementCluster.
+	metadata := apim.Object["metadata"].(map[string]interface{})
+	status := apim.Object["status"].(map[string]interface{})
 	services := status["services"].(map[string]interface{})
 
 	info := ManagementClusterInfo{
@@ -316,19 +334,24 @@ func extractManagementClusterInfo(apimObject map[string]interface{}) ManagementC
 		Version:   status["versions"].(map[string]interface{})["reconciled"].(string),
 	}
 
-	// Build the management URL with override handling
-	defaultURL := fmt.Sprintf("https://%s.%s.svc:2000", services["juhu"], info.Namespace)
-	log.Log(alog.INFO, "URL to use is %s", fmt.Sprintf("%s.%s.svc:2000", services["juhu"], info.Namespace))
-
-	hostOverride := os.Getenv("MGMT_HOST")
-	info.URL = defaultURL
-
-	if hostOverride != "" {
+	// An explicitly configured host is operator-supplied configuration and
+	// is used as-is
+	if hostOverride := os.Getenv("MGMT_HOST"); hostOverride != "" {
 		info.URL = ensureHTTPSPrefix(hostOverride)
 		log.Log(alog.INFO, "Override host set - using %s for manager", hostOverride)
+		return info, true
 	}
 
-	return info
+	// The management server hostname comes from the ManagementCluster status,
+	// which any principal that can write the custom resource can set. Only
+	// use it if the Service it names is controlled by this ManagementCluster.
+	juhu, _ := services["juhu"].(string)
+	url, ok := nets.OwnedServiceURL(getKubeClient(), "manager", "management.apiconnect.ibm.com", "ManagementCluster", string(apim.GetUID()), info.Namespace, juhu, 2000)
+	if !ok {
+		return info, false
+	}
+	info.URL = url
+	return info, true
 }
 
 func ensureHTTPSPrefix(url string) string {

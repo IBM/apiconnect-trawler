@@ -10,6 +10,7 @@ resources:
 - serviceaccount.yaml
 - networkpolicy_trawler-a7s.yaml
 - networkpolicy_trawler.yaml
+- networkpolicy_trawler_egress.yaml
 - secret-mgmt.yaml
 - secret-dp.yaml
 # Uncomment cluster role and comment out role if you want to give cluster wide permissions

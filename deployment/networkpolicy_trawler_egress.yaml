@@ -1,0 +1,107 @@
+# Egress policy for the trawler.
+#
+# Restricts the trawler to the outbound connections it makes when run with the
+# sample config.yaml:
+#
+#   net          destination                    port
+#   ------------ ------------------------------ ----
+#   (all)        Kubernetes API server          443/6443
+#   (all)        DNS                            53/5353
+#   datapower    gateway pods (REST management) 5554
+#   datapower    gateway pods (api_tests)       9443
+#   manager      management server (juhu)       2000
+#   analytics    analytics director             3009
+#
+# Replace gateway-namespace / analytics-namespace / manager-namespace with the
+# namespaces of the corresponding subsystems.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: trawler-egress
+spec:
+  podSelector:
+    matchLabels:
+      app: trawler
+  policyTypes:
+    - Egress
+  egress:
+    # Kubernetes API server, used by the in-cluster kubeconfig (the datapower
+    # net lists gateway pods through it), and external HTTPS endpoints (e.g. the
+    # optional consumption net).
+    # Both ports are required on OpenShift (OVN-Kubernetes): the kubernetes
+    # service exposes 443 but the hosted API server listens on 6443, and
+    # OVN-K evaluates egress policy against the post-DNAT destination.
+    - ports:
+        - port: 443
+          protocol: TCP
+        - port: 6443
+          protocol: TCP
+    # DNS, needed by the manager and analytics nets to resolve their .svc
+    # hostnames (and by the consumption net and api_tests for external ones).
+    # The selector below is for OpenShift; on upstream Kubernetes use
+    # namespaceSelector kubernetes.io/metadata.name=kube-system with
+    # podSelector k8s-app=kube-dns (and port 53 only).
+    # Both 53 and 5353 are required on OpenShift (OVN-Kubernetes): the
+    # dns-default service exposes 53 but the openshift-dns pods listen on 5353,
+    # and OVN-K evaluates egress policy against the post-DNAT destination.
+    # Allowing only 53 makes every lookup time out.
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: openshift-dns
+          podSelector:
+            matchLabels:
+              dns.operator.openshift.io/daemonset-dns: default
+      ports:
+        - port: 53
+          protocol: UDP
+        - port: 53
+          protocol: TCP
+        - port: 5353
+          protocol: UDP
+        - port: 5353
+          protocol: TCP
+    # Manager net: management server (juhu) admin API on port 2000. The trawler
+    # must run in a namespace the management server's ingress policy accepts.
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: manager-namespace
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: juhu
+              app.kubernetes.io/managed-by: ibm-apiconnect
+      ports:
+        - port: 2000
+          protocol: TCP
+    # Analytics net: analytics director health/stats API on port 3009. The
+    # trawler must run in a namespace the analytics ingress policy accepts (see
+    # networkpolicy_trawler-a7s.yaml).
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: analytics-namespace
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: director
+              app.kubernetes.io/managed-by: ibm-apiconnect
+      ports:
+        - port: 3009
+          protocol: TCP
+    # Datapower net: REST management on port 5554 and api_tests on port 9443 of
+    # the gateway pods created by the datapower-operator.
+    # Remove the namespaceSelector, keeping only the podSelector, if the
+    # trawler runs in the same namespace as the gateways.
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: gateway-namespace
+          podSelector:
+            matchLabels:
+              crd.apiconnect.ibm.com/kind: datapower
+              app.kubernetes.io/managed-by: datapower-operator
+      ports:
+        - port: 5554
+          protocol: TCP
+        - port: 9443
+          protocol: TCP

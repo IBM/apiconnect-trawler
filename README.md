@@ -33,8 +33,7 @@ logging:
 nets:
   datapower:
     enabled: true
-    timeout: 5 
-    username: trawler-monitor
+    timeout: 5
     namespace: apic-gateway
   product:
     enabled: true
@@ -101,10 +100,12 @@ export CERT_PATH=secrets/cert
 ### DataPower
 
  - Log into your cluster. 
- - Ensure you have the password available in the secrets directory and the username set in your config
+ - Ensure the username and password are available in the secrets directory. Use a read-only DataPower user rather than `admin` - see [Creating a read-only DataPower user](docs/datapower-readonly-user.md).
 
 ```
-kubectl get secret gateway-admin-secret -o yaml | grep " password" | awk '{print $2}' | base64 -d > secrets/datapower/password
+mkdir -p secrets/datapower
+echo -n trawler-monitor > secrets/datapower/username
+kubectl get secret trawler-dp-user -o jsonpath='{.data.password}' | base64 -d > secrets/datapower/password
 ```
 
  - Open port-forward to both ports 5554 (for REST Management) and 9443 (for API Invoke)

@@ -12,6 +12,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promauto"
 	"k8s.io/client-go/dynamic"
+	"k8s.io/client-go/kubernetes"
 )
 
 type Analytics struct {
@@ -105,6 +106,12 @@ var eventsOut = promauto.NewGaugeVec(prometheus.GaugeOpts{Name: "analytics_inges
 
 var apiCallsGauge *prometheus.GaugeVec
 var log = alog.UseChannel("a7s")
+
+// Indirection points for testing
+var (
+	getCustomResourceList = nets.GetCustomResourceList
+	getKubeClient         = func() kubernetes.Interface { return nets.GetKubeClient() }
+)
 
 var healthStatus = promauto.NewGaugeVec(
 	prometheus.GaugeOpts{
@@ -206,26 +213,40 @@ func (a *Analytics) ingestionStats(analytics_url string, analyticsName string, a
 }
 
 func (a *Analytics) findAnalytics(dynamicClient dynamic.DynamicClient) error {
-	a7ss := nets.GetCustomResourceList("analytics.apiconnect.ibm.com", "v1beta1", "analyticsclusters", a.Config.Namespace)
-
+	if a.Config.Insecure {
+		log.Log(alog.WARNING, "analytics net has insecure set - the analytics client certificate is sent without verifying the certificate of the server")
+	}
+	a7ss := getCustomResourceList("analytics.apiconnect.ibm.com", "v1beta1", "analyticsclusters", a.Config.Namespace)
+	if a7ss == nil {
+		return nil
+	}
 	for _, a7s := range a7ss.Items {
 		analyticsName := a7s.Object["metadata"].(map[string]interface{})["name"].(string)
 		analyticsNamespace := a7s.Object["metadata"].(map[string]interface{})["namespace"].(string)
 		version := a7s.Object["status"].(map[string]interface{})["versions"].(map[string]interface{})["reconciled"].(string)
 		log.Log(alog.INFO, "Found analyticscluster: name %s, namespace %s, version: %s", analyticsName, analyticsNamespace, version)
 
-		services := a7s.Object["status"].(map[string]interface{})["services"].(map[string]interface{})
-
 		var analytics_url string
-		analytics_url = fmt.Sprintf("https://%s.%s.svc:3009", services["director"], analyticsNamespace)
-		log.Log(alog.INFO, "Host/port to use is  %s", fmt.Sprintf("%s.%s.svc:3009", services["director"], analyticsNamespace))
 		if a.Config.Host != "" {
-			// TODO: Add support to run from outside the cluster
+			// An explicitly configured host is operator-supplied configuration
+			// and is used as-is
 			analytics_url = a.Config.Host
 			if !strings.HasPrefix(analytics_url, "https://") {
 				analytics_url = "https://" + analytics_url
 			}
 			log.Log(alog.INFO, "Override host set - using %s for analytics", a.Config.Host)
+		} else {
+			// The director hostname comes from the AnalyticsCluster status, only use
+			// it if the Service it names is controlled by this AnalyticsCluster -
+			// otherwise the analytics client certificate would be presented to
+			// an unverified endpoint.
+			services := a7s.Object["status"].(map[string]interface{})["services"].(map[string]interface{})
+			director, _ := services["director"].(string)
+			var ok bool
+			analytics_url, ok = nets.OwnedServiceURL(getKubeClient(), "analytics", "analytics.apiconnect.ibm.com", "AnalyticsCluster", string(a7s.GetUID()), analyticsNamespace, director, 3009)
+			if !ok {
+				continue
+			}
 		}
 		a.clusterHealth(analytics_url, analyticsName, analyticsNamespace)
 		a.apiCallCount(analytics_url, analyticsName, analyticsNamespace)
